@@ -206,7 +206,7 @@ func (g grammar) bind(binding *sitter.Node, src []byte) {
 // in functions are part of them.
 func Parse(file string, src []byte) ([]unit.Unit, unit.Decls, error) {
 	var marked error
-	p := &parser{file: file, src: src, test: IsTestPath(file), routers: map[string]bool{}, exportedAs: map[string][]string{}, moduleVars: map[string]string{}}
+	p := &parser{file: file, src: src, test: IsTestPath(file), routers: map[string]bool{}, exportedAs: map[string][]exportName{}, moduleVars: map[string]string{}}
 	err := syntax.Parse(languageOf(file), src, func(root *sitter.Node) {
 		p.imports = imports(root, src)
 		p.decls.WholeImports = wholeImports(root, src)
@@ -239,7 +239,7 @@ func Parse(file string, src []byte) ([]unit.Unit, unit.Decls, error) {
 		if p.routeFile() {
 			for i := range p.units {
 				u := &p.units[i]
-				u.Entry = u.Entry || declared[u.Name] && nextMethods[u.Name] || slices.ContainsFunc(p.exportedAs[u.Name], func(as string) bool { return nextMethods[as] })
+				u.Entry = u.Entry || declared[u.Name] && nextMethods[u.Name] || slices.ContainsFunc(p.exportedAs[u.Name], exportName.method)
 			}
 			p.reexportedHandlers(root)
 			p.madeHandlers()
@@ -268,7 +268,7 @@ func (p *parser) markExported(root *sitter.Node) {
 		if v := n.ChildByFieldName("value"); v != nil && v.Kind() == "identifier" {
 			name := v.Utf8Text(p.src)
 			names[name], external[name] = true, true
-			p.exportedAs[name] = append(p.exportedAs[name], "default")
+			p.exportedAs[name] = append(p.exportedAs[name], exportName{"default", n})
 		}
 		for j := uint(0); j < n.NamedChildCount(); j++ {
 			clause := n.NamedChild(j)
@@ -287,7 +287,7 @@ func (p *parser) markExported(root *sitter.Node) {
 					if alias := spec.ChildByFieldName("alias"); alias != nil {
 						external[local], as = true, alias.Utf8Text(p.src)
 					}
-					p.exportedAs[local] = append(p.exportedAs[local], as)
+					p.exportedAs[local] = append(p.exportedAs[local], exportName{as, spec})
 				}
 			}
 		}
@@ -434,7 +434,7 @@ type parser struct {
 	moduleVars map[string]string
 	// exportedAs are the names export clauses and a default export give the
 	// module's names (export { handler as GET }: handler as GET).
-	exportedAs map[string][]string
+	exportedAs map[string][]exportName
 }
 
 // declaration records the units and declarations of a top-level
@@ -584,7 +584,30 @@ func (p *parser) route(stmt *sitter.Node) (unit.Unit, bool) {
 		return unit.Unit{}, false
 	}
 	method, receiver := callee.ChildByFieldName("property"), callee.ChildByFieldName("object")
-	first, last := args.NamedChild(0), unwrapped(args.NamedChild(args.NamedChildCount()-1))
+	first := args.NamedChild(0)
+	// the callbacks after the path, arrays of them flattened (Express
+	// takes [requireAuth, listUsers] as it does requireAuth, listUsers)
+	var callbacks []*sitter.Node
+	var flatten func(n *sitter.Node)
+	flatten = func(n *sitter.Node) {
+		if n.IsExtra() {
+			return // a comment among the callbacks
+		}
+		if n = unwrapped(n); n.Kind() != "array" {
+			callbacks = append(callbacks, n)
+			return
+		}
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			flatten(n.NamedChild(i))
+		}
+	}
+	for i := uint(1); i < args.NamedChildCount(); i++ {
+		flatten(args.NamedChild(i))
+	}
+	if len(callbacks) == 0 {
+		return unit.Unit{}, false
+	}
+	last := callbacks[len(callbacks)-1]
 	named := last.Kind() == "identifier" || last.Kind() == "member_expression"
 	if method == nil || !httpMethods[method.Utf8Text(p.src)] || receiver == nil || receiver.Kind() != "identifier" || !p.isRouter(receiver.Utf8Text(p.src)) ||
 		(first.Kind() != "string" && first.Kind() != "template_string") || !isFunction(last) && !named {
@@ -600,12 +623,8 @@ func (p *parser) route(stmt *sitter.Node) (unit.Unit, bool) {
 	// resolves it wherever it is. Either way the route calls the
 	// middleware before it (requireAuth), which every request runs.
 	var u unit.Unit
-	refs := make([]*sitter.Node, 0, args.NamedChildCount())
-	inlineMiddleware := false
-	for i := uint(1); i+1 < args.NamedChildCount(); i++ {
-		refs = append(refs, unwrapped(args.NamedChild(i)))
-		inlineMiddleware = inlineMiddleware || isFunction(refs[len(refs)-1])
-	}
+	refs := slices.Clone(callbacks[:len(callbacks)-1])
+	inlineMiddleware := slices.ContainsFunc(refs, isFunction)
 	switch {
 	case named:
 		u = p.unit(name, stmt, stmt, false)
@@ -653,36 +672,70 @@ type made struct {
 	exported bool
 }
 
-// madeHandlers adds a unit for each variable a call makes, or another
-// function names, that a route file exports as an HTTP method (export
-// const GET = withAuth(handler), const handler = NextAuth(options) and
-// export { handler as GET }, or export const GET = handler), calling what
-// the call does and the functions it is given, or the function named.
+// madeHandlers adds, for each variable a call makes or another function
+// names that a route file exports as an HTTP method (export const GET =
+// withAuth(handler), const handler = NextAuth(options) and export {
+// handler as GET, handler as POST }, or export const GET = handler), a
+// unit calling what the call does and the functions it is given (see
+// given), and a unit for each method an export clause gives it.
 func (p *parser) madeHandlers() {
 	for _, m := range p.made {
-		asMethod := m.exported && nextMethods[m.name] || slices.ContainsFunc(p.exportedAs[m.name], func(as string) bool { return nextMethods[as] })
-		if !asMethod {
+		direct := m.exported && nextMethods[m.name] // export const GET = withAuth(handler)
+		var aliases []exportName                    // const handler = ...; export { handler as GET }
+		for _, e := range p.exportedAs[m.name] {
+			switch {
+			case e.method() && e.as == m.name: // const GET = ...; export { GET }: the declaration is the entry
+				direct = true
+			case e.method():
+				aliases = append(aliases, e)
+			}
+		}
+		if !direct && len(aliases) == 0 {
 			continue
 		}
 		u := p.unit(m.name, m.decl, m.decl, true)
-		u.Entry, u.External = true, true
-		var given []unit.Call
-		value := unwrapped(m.decl.ChildByFieldName("value"))
-		if c, ok := p.reference(value, u.StartLine); ok { // export const GET = handler
-			given = append(given, c)
+		u.Entry, u.External = direct, true
+		u.Calls = append(p.given(unwrapped(m.decl.ChildByFieldName("value")), u.StartLine), u.Calls...)
+		p.units = append(p.units, u)
+		// Each method an alias exports is an entry point of its own, a unit
+		// of the export calling the handler: not another copy of its code.
+		for _, a := range aliases {
+			e := p.unit(a.as, a.at, a.at, true)
+			e.Entry, e.External = true, true
+			e.Calls = append(e.Calls, unit.Call{Kind: unit.FreeCall, Name: m.name, Line: e.StartLine})
+			p.units = append(p.units, e)
 		}
-		args := value.ChildByFieldName("arguments")
-		for i := uint(0); args != nil && i < args.NamedChildCount(); i++ {
-			// a function: one of the module's, an import, or a method (controller.get)
-			if arg := unwrapped(args.NamedChild(i)); arg.Kind() == "member_expression" || arg.Kind() == "identifier" && p.isFunctionName(arg.Utf8Text(p.src)) {
-				if c, ok := p.reference(arg, u.StartLine); ok {
-					given = append(given, c)
-				}
+	}
+}
+
+// exportName is a name an export clause or a default export gives one of
+// the module's names, and where.
+type exportName struct {
+	as string
+	at *sitter.Node
+}
+
+// method reports whether the export is a Next.js route handler's name.
+func (e exportName) method() bool { return nextMethods[e.as] }
+
+// given returns the calls of the functions a made handler's value names:
+// the handler itself (export const GET = handler), or those a factory is
+// given (withAuth(save)), each one of the module's functions, an import or
+// a method (controller.get), not a value such as an options object.
+func (p *parser) given(value *sitter.Node, line int) []unit.Call {
+	var calls []unit.Call
+	if c, ok := p.reference(value, line); ok {
+		calls = append(calls, c)
+	}
+	args := value.ChildByFieldName("arguments")
+	for i := uint(0); args != nil && i < args.NamedChildCount(); i++ {
+		if arg := unwrapped(args.NamedChild(i)); arg.Kind() == "member_expression" || arg.Kind() == "identifier" && p.isFunctionName(arg.Utf8Text(p.src)) {
+			if c, ok := p.reference(arg, line); ok {
+				calls = append(calls, c)
 			}
 		}
-		u.Calls = append(given, u.Calls...)
-		p.units = append(p.units, u)
 	}
+	return calls
 }
 
 // isFunctionName reports whether a name is one of the module's functions
